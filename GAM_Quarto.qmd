@@ -1,0 +1,1135 @@
+---
+title: "Can a GAM improve forecasts of next-day stock returns?"
+subtitle: "Covariate construction, model diagnostics and sensitivity analysis"
+lang: en-GB
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    toc-title: "Contents"
+    number-sections: true
+    code-fold: true
+    code-summary: "Show R code"
+    code-copy: true
+    code-overflow: scroll
+    df-print: paged
+    fig-cap-location: bottom
+    embed-resources: true
+    smooth-scroll: true
+execute:
+  echo: true
+  warning: false
+  message: false
+  cache: false
+fig-width: 10
+fig-height: 5
+---
+
+# Introduction
+
+This investigation considers whether a generalised additive model (GAM) can improve forecasts of AAPL's next-day log returns relative to an ordinary least squares (OLS) linear model. For both, their respective model covariates were determined by minimisation of AIC on the training dataset. 
+
+The initial linear model provides a benchmark for assessing conditional associations between returns and information available at the preceding close. Residual diagnostics then help identify potential departures from its assumptions, including nonlinear relationships that a GAM might capture.
+
+The distinction between **explaining the training data** and **forecasting future observations** is important to discuss. A more flexible model may describe historical observations more closely without improving prediction (as we will unfortunately see later). Consequently, neither a higher training $R^2$ nor statistically significant smooth terms would, by themselves, establish that the GAM **forecasts** more accurately.
+
+For future projects, it may be useful to split the data three ways: training data, preliminary test data, and test data. This would then allow for me to fit model parameters upon initial training data, investigaet which may perform best on unseen data through our preliminary test set, refit parameters including this preliminary test data, and then undergo final test data analysis. This may then improve the predicticve power of the model, rather than selecting the model with the highest explanatory power on previously observed data, and hoping for this to indeed translate to predictive power. 
+
+
+
+```{r}
+#| label: setup
+#| include: false
+
+library(quantmod)
+library(zoo)
+library(TTR)
+library(glmnet)
+library(ggplot2)
+library(changepoint)
+library(mgcv)
+```
+
+# Data and explanatory variables
+
+## Initial data collection
+
+Apple (`AAPL`) is the response asset, while `QQQ` supplies the return series used to construct the changepoint predictor. The motivation is to investigate whether recent changes in the behaviour of a related market (the NASDAQ) series contain information about Apple's subsequent returns.
+
+The interpretation requires care because Apple is represented within QQQ. The signal therefore cannot be interpreted as a wholly separate source of market information: part of its behaviour may reflect Apple itself, especially seen as AAPL has a significant Market Cap. This overlap does **not**, by itself, create look-ahead bias when predictors use only information available before the response period. However, it limits any interpretation of the estimated relationship as an independent market effect or a causal influence.
+
+The code aligns prices by date before constructing the modelling dataset.
+
+
+
+```{r}
+# Defining ticker and pulling stock data
+ticker <- "AAPL"
+signal_ticker <- "QQQ"
+start_date <- "2016-01-01"
+
+stock <- getSymbols(
+  Symbols = ticker,
+  src = "yahoo",
+  from = start_date,
+  to = Sys.Date(),
+  auto.assign = FALSE
+)
+
+signal_prices <- getSymbols(
+  Symbols = signal_ticker,
+  src = "yahoo",
+  from = start_date,
+  to = Sys.Date(),
+  auto.assign = FALSE
+)
+
+# Keep only dates with an observed closing price.
+# Filter the dated objects so prices and dates stay aligned.
+stock <- stock[!is.na(Cl(stock)), ]
+signal_prices <- signal_prices[!is.na(Cl(signal_prices)), ]
+
+
+
+# Put observations in chronological order
+signal_prices <- signal_prices[order(index(signal_prices))]
+stock <- stock[order(index(stock))]
+
+
+# Align closing prices by date
+# Keep every stock date and match the signal-asset price to that date
+aligned_prices <- merge(
+  Cl(stock),
+  Cl(signal_prices),
+  join = "left"
+)
+
+colnames(aligned_prices) <- c(
+  "stock_close",
+  "signal_close"
+)
+
+
+# Convert to numeric AFTER matching dates
+close_price <- as.numeric(aligned_prices$stock_close)
+```
+
+
+## Constructing the changepoint predictor
+
+The changepoint predictor is derived from daily QQQ log returns. At each available close, the procedure examines the most recent **500 return observations** and identifies changes in their mean. A detected change is treated as recent when it lies within **5 return observations** of the end of that window.
+
+These choices express an exploratory hypothesis: a recent shift in the mean of the signal asset's returns may be associated with the response asset's next-day return. They do not establish that a 500-observation window or a 5-observation threshold is optimal. I have only empirically tested other observation windows, however this will not be discussed here. In the future, I would be interested in exploring a more rigorous method for defining the parameters of this explanatory variable, adn hwo this can impact the model. 
+
+
+### Detection method and penalty
+
+The code uses `cpt.mean()` with the PELT algorithm and an **MBIC penalty**. PELT searches for a segmentation that optimises the specified penalised cost. 
+
+
+MBIC I've seen predominantly used in the Changepoint Detection and Time Series analysis module. I have only started to preread this module in advance of my next semester, hence the MBIC penalty may be suboptimal for this modelling method. 
+
+
+The minimum segment length is one observation. The rationale behind this was to allow for single day large swings to impact our predictions. These could be things like US interest rate expectation changes, war declarations, or news surrounding particularly significant legislation for AAPL. 
+
+
+The default normal-based mean-change model is also a working approximation. Heavy tails and changing volatility can complicate the distinction between an isolated large return and a persistent change in mean. In the future, a student-t distribution may be worth investigating. 
+
+
+
+### Magnitude and timing
+
+Within each window, returns are standardised before detection. The predictor's magnitude is then calculated using the original, unstandardised returns:
+
+$$
+C_t =
+\begin{cases}
+\overline{q}_{\text{after},t}
+-
+\overline{q}_{\text{before},t},
+&
+\text{if the latest detected change is recent},\\
+0,
+&
+\text{otherwise},
+\end{cases}
+$$
+
+where $q_t$ denotes the signal asset's log return. The two means refer to the segments immediately after and before the latest detected change.
+
+Thus, a positive value represents an estimated upward shift in mean return, while a negative value represents an estimated downward shift. A zero means that the procedure did not identify a qualifying recent change; it is not proof that the underlying mean was constant, as the signal to noise ratio can be quite unfavourable for stock market price data.
+
+It is also worth noting that for changepoint detection, detection time is not neccessarily equal to changepoint time. This may mean that we need a few days' returns to actually establish that some market regime shift has occured, by which point this will likely be reflected within Apple's share price. 
+
+
+
+```{r}
+# Changepoint settings
+window_size <- 500
+recent_days <- 5
+minimum_segment <- 1
+
+# Calculate signal-asset returns and keep their dates
+signal_returns <- na.omit(diff(log(Cl(signal_prices))))
+
+signal_dates <- as.Date(index(signal_returns))
+signal_returns <- as.numeric(signal_returns)
+
+# Store the signal calculated on each signal-asset date
+signal_changepoint_effect <- rep(NA_real_, length(signal_returns))
+
+# Define the signal-asset changepoint explanatory variable
+for (i in window_size:length(signal_returns)) {
+
+  # Use the most recent window_size returns available on this date
+  first_row <- i - window_size + 1
+  recent_returns <- signal_returns[first_row:i]
+
+  # Standardise using only this historical window
+  scaled_returns <- (
+    recent_returns - mean(recent_returns)
+  ) / sd(recent_returns)
+
+  fit <- cpt.mean(
+    scaled_returns,
+    method = "PELT",
+    penalty = "MBIC",
+    minseglen = minimum_segment
+  )
+
+  changes <- cpts(fit)
+
+  # Signal is zero unless we find a recent change
+  signal_changepoint_effect[i] <- 0
+
+  if (length(changes) > 0) {
+
+    last_change <- changes[length(changes)]
+    days_since_change <- window_size - last_change
+
+    if (days_since_change <= recent_days) {
+
+      # Find where the segment before the change starts
+      segment_start <- 1
+
+      if (length(changes) > 1) {
+        previous_change <- changes[length(changes) - 1]
+        segment_start <- previous_change + 1
+      }
+
+      # Calculate means in the original return units
+      mean_before <- mean(
+        recent_returns[segment_start:last_change]
+      )
+
+      mean_after <- mean(
+        recent_returns[(last_change + 1):window_size]
+      )
+
+      signal_changepoint_effect[i] <- mean_after - mean_before
+    }
+  }
+}
+
+# Match the signal to the existing stock rows
+stock_dates <- as.Date(index(aligned_prices))
+
+lagged_signal_changepoint_effect <- rep(NA_real_, length(stock_dates))
+
+for (i in seq_along(stock_dates)) {
+
+  # Only use signal-asset dates before this stock date
+  earlier_rows <- which(signal_dates < stock_dates[i])
+
+  if (length(earlier_rows) > 0) {
+
+    latest_row <- earlier_rows[length(earlier_rows)]
+
+    lagged_signal_changepoint_effect[i] <- signal_changepoint_effect[latest_row]
+  }
+}
+```
+
+## Additional explanatory variables
+
+Let $P_t$ denote the stock's closing price on observation date $t$. The response is
+
+$$
+r_t = \log\left(\frac{P_t}{P_{t-1}}\right).
+$$
+
+Each predictor is available by the preceding close. A row therefore pairs today's realised return with yesterday's information, which is equivalent to forecasting the next day's return from the current close.
+
+| Predictor | Intended information |
+|:--|:--|
+| Five-day return simple moving average | Momentum indication |
+| MACD | Recent price momentum |
+| MACD signal | A smoothed version of the MACD series |
+| RSI | Relative strength of recent price movements |
+| Previous log return | Short-term return dependence |
+| Lagged changepoint effect | A recent estimated shift in the signal asset's mean return |
+
+These variables are hypotheses about useful information, not established predictors of future returns.
+
+
+
+
+
+
+
+Rows with incomplete response or predictor values are removed jointly. This avoids independently dropping values from different series and inadvertently misaligning observations.
+
+```{r}
+n <- length(close_price)
+
+# Today's return in row i: log(P_i / P_{i-1})
+log_return_today <- rep(NA_real_, n)
+
+for (i in 2:n) {
+  log_return_today[i] <- log(
+    close_price[i] / close_price[i - 1]
+  )
+}
+
+# Yesterday's return in row i
+log_return_yesterday <- c(
+  NA_real_,
+  head(log_return_today, -1)
+)
+
+# Indicators calculated through each day's close
+sma_log_return_5 <- as.numeric(SMA(log_return_today, n = 5))
+
+macd_values <- MACD(
+  close_price,
+  nFast = 12,
+  nSlow = 26,
+  nSig = 9,
+  maType = SMA
+)
+
+rsi <- as.numeric(RSI(close_price, n = 14))
+
+# Keep the response and predictors together
+# Shift each stock indicator down one row to use yesterday's value
+explanatory_vars <- data.frame(
+  date = index(aligned_prices),
+
+  log_return_today = log_return_today,
+
+  sma_5_returns_yesterday = c(
+    NA_real_,
+    head(sma_log_return_5, -1)
+  ),
+
+  macd_yesterday = c(
+    NA_real_,
+    head(as.numeric(macd_values[, "macd"]), -1)
+  ),
+
+  macd_signal_yesterday = c(
+    NA_real_,
+    head(as.numeric(macd_values[, "signal"]), -1)
+  ),
+
+  rsi_yesterday = c(
+    NA_real_,
+    head(rsi, -1)
+  ),
+
+  log_return_yesterday = log_return_yesterday
+)
+
+# Signal-asset has already been aligned to an earlier date
+explanatory_vars$lagged_signal_changepoint_effect <- lagged_signal_changepoint_effect
+
+# Create model_data from the CURRENT response and predictors
+# Remove incomplete rows from all columns together
+model_data <- explanatory_vars[
+  complete.cases(explanatory_vars),
+]
+```
+
+## Chronological training and test split
+
+The earliest 80% of complete observations form the training set; the latest 20% form the test set. This preserves the forecasting direction: the models are estimated on earlier observations and evaluated on later ones.
+
+
+The fitted models are estimated once on the training period. Later predictions can use newly observed lagged information without refitting the model; this represents a sequence of one step ahead forecasts from a fixed fitted model.
+
+```{r}
+# Put observations in date order
+model_data <- model_data[order(model_data$date), ]
+
+# Find the row at the 80% boundary
+split_row <- floor(0.8 * nrow(model_data))
+
+# Earlier 80%: training data
+train_data <- model_data[1:split_row, ]
+
+# Later 20%: test data
+test_data <- model_data[(split_row + 1):nrow(model_data), ]
+```
+
+
+
+
+# The OLS benchmark
+
+## Model specification
+
+The linear model is
+
+$$
+r_t = \beta_0 + \sum_{j=1}^{6}\beta_j x_{j,t-1} + \varepsilon_t,
+$$
+
+where $x_{j,t-1}$ denotes the corresponding lagged predictor.
+
+Under the conditional-mean specification,
+
+$$
+\mathbb{E}[\varepsilon_t \mid \mathbf{x}_{t-1}] = 0,
+$$
+
+the linear component represents the expected return given the included predictors. Each coefficient describes a conditional association holding the other predictors fixed; it is not automatically a causal effect.
+
+OLS selects coefficients to minimise the training residual sum of squares:
+
+$$
+\widehat{\boldsymbol{\beta}}
+=
+\underset{\boldsymbol{\beta}}{\operatorname{argmin}}
+\sum_{t\in\mathcal{T}_{\mathrm{train}}}
+\left(r_t-\beta_0-\sum_{j=1}^{6}\beta_j x_{j,t-1}\right)^2.
+$$
+
+```{r}
+linear_model_2 <- lm(
+  log_return_today ~
+    sma_5_returns_yesterday +
+    macd_yesterday +
+    macd_signal_yesterday +
+    rsi_yesterday +
+    log_return_yesterday +
+    lagged_signal_changepoint_effect,
+  data = train_data
+)
+
+print(summary(linear_model_2))
+```
+
+### Interpreting the summary
+
+We observe a low adjusted R-squared of 0.02846, indicating our model as a whole does not have strong explanatory power using our previously defined covariates. 
+
+Large coefficient p-values indicate limited evidence against the corresponding zero-coefficient hypotheses under the inferential assumptions. These are present for the majority of the covariates, however it is worth noting we observe statistically significant evidence against the afforementioned zero-coefficient null hypothesis. 
+
+
+
+
+
+## Model diagnostics
+
+The training residuals are the differences between observed and fitted returns. The standard diagnostic plots assess different features of the fitted model.
+
+| Diagnostic | Main question |
+|:--|:--|
+| Residuals versus fitted values | Is there systematic structure left in the conditional mean? |
+| Normal Q–Q plot | Are the residual tails and overall shape compatible with a normal approximation? |
+| Scale–location plot | Does residual spread change with the fitted mean? |
+| Residuals versus leverage | Which observations combine unusual predictor values with potentially influential residuals? |
+
+Leverage concerns an observation's position in predictor space. Cook's distance combines residual size and leverage to assess its influence on the fitted OLS model. A large residual alone does not necessarily imply high influence.
+
+These plots describe the training fit. They do not, on their own, establish forecast accuracy or exclude serial dependence and volatility clustering. Those time-series properties would require additional diagnostics.
+
+```{r}
+# Training fitted values and residuals
+train_data$prediction <- as.numeric(fitted(linear_model_2))
+train_data$residual <- as.numeric(residuals(linear_model_2))
+
+# Predictions on the separate test data
+test_data$prediction <- as.numeric(
+  predict(linear_model_2, newdata = test_data)
+)
+
+test_data$residual <- (
+  test_data$log_return_today - test_data$prediction
+)
+
+# Cook's distances correspond to TRAINING rows
+train_data$cooks_distance <- as.numeric(
+  cooks.distance(linear_model_2)
+)
+
+# Model diagnostics: these describe the training fit
+par(mfrow = c(2, 2))
+plot(linear_model_2)
+par(mfrow = c(1, 1))
+```
+
+
+
+
+## Sensitivity to influential observations
+
+The next step removes the ten training observations with the largest OLS Cook's distances and refits the same model.
+
+This is a sensitivity exercise, not a rule for automatically discarding observations. Extreme returns may be genuine features of the process that the model must eventually forecast. I will not be removing these observations when defining the GAM model later on, as alot of these outliers correspond to pretty large price changes, alot of the time determined by a news event. 
+
+
+Substantial changes in coefficient signs or magnitudes would indicate that the estimated relationships depend strongly on these observations. Small changes would provide evidence of stability under this particular deletion exercise, but would not establish robustness to every alternative sample or market period.
+
+
+Selecting ten observations is a diagnostic choice rather than a formal significance threshold. The reduced fit also uses a selected sample, so its usual p-values should not be interpreted as though the deletions had been specified independently of the observed data.
+
+```{r}
+# Inspect the largest Cook's distances in the training data
+largest <- head(
+  order(train_data$cooks_distance, decreasing = TRUE),
+  10
+)
+
+print(train_data[
+  largest,
+  c(
+    "date",
+    "log_return_today",
+    "prediction",
+    "residual",
+    "cooks_distance"
+  )
+])
+
+
+# Remove these TRAINING rows and refit the same model
+train_data_reduced <- train_data[-largest, ]
+
+linear_model_2_reduced <- update(
+  linear_model_2,
+  data = train_data_reduced
+)
+
+
+# Compare coefficients
+original_coefficients <- coef(linear_model_2)
+
+reduced_coefficients <- coef(linear_model_2_reduced)[
+  names(original_coefficients)
+]
+
+coefficient_comparison <- data.frame(
+  variable = names(original_coefficients),
+  original = as.numeric(original_coefficients),
+  after_removal = as.numeric(reduced_coefficients),
+  change = as.numeric(
+    reduced_coefficients - original_coefficients
+  ),
+  sign_changed = as.numeric(original_coefficients) *
+    as.numeric(reduced_coefficients) < 0
+)
+
+print(coefficient_comparison, digits = 4, row.names = FALSE)
+
+
+
+
+
+# Plot the signal-asset explanatory variable during the training period
+signal_changepoint_plot <- ggplot(
+  train_data,
+  aes(x = date, y = lagged_signal_changepoint_effect)
+) +
+  geom_line() +
+  geom_point() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(
+    x = "Date",
+    y = paste(signal_ticker, "changepoint effect"),
+    title = paste(signal_ticker, "explanatory variable over the training period")
+  ) +
+  theme_minimal()
+```
+
+
+
+
+# Exploring possible nonlinear relationships
+
+Residuals are plotted against each explanatory variable, with a LOESS curve to highlight possible remaining structure.
+
+For an OLS model with an intercept, the normal equations imply
+
+$$
+\sum_t \widehat{\varepsilon}_t = 0,
+\qquad
+\sum_t x_{j,t-1}\widehat{\varepsilon}_t = 0
+$$
+
+for each included predictor. The training residuals are therefore orthogonal to those predictor columns. Nevertheless, this does not rule out a **nonlinear** residual relationship.
+
+The relevant visual benchmark is a curve that is approximately horizontal around zero. Persistent curvature can motivate a more flexible conditional-mean model, but these are exploratory plots rather than formal tests of conditional linearity.
+
+Correlated predictors complicate interpretation: a pattern against one covariate can arise from misspecification involving another. The LOESS bands are also pointwise smoothing intervals, not simultaneous tests adjusted for inspecting several plots or for time-series dependence.
+
+
+
+## Five-day moving average
+
+```{r}
+sma_5_vs_residuals <- ggplot(
+  train_data,
+  aes(x = sma_5_returns_yesterday, y = residual)
+) +
+  geom_point(alpha = 0.4) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(method = "loess", formula = y ~ x, se = TRUE) +
+  labs(
+    x = "Yesterday's SMA (5 days)",
+    y = "Train residual"
+  )
+
+print(sma_5_vs_residuals)
+```
+
+We observe a few things from this plot immediately. Firstly, we note the LOESS curve remains at approximately 0 throughout our observations, while also looking roughly linear. This may therefore indicate the additional model complexity introduced when adding a non linear relationship may not significantly improve the explanatory power of the model enough to justify its inclusion. 
+
+Further, it is worth noting that we observe some distinct clusters appearing. These most likely correspond to different price regimes of the stock, however this is worth investigation. (note to self: could be some form of technical stuff, like support and resistance levels??)
+
+## MACD
+
+```{r}
+macd_vs_residuals <- ggplot(
+  train_data,
+  aes(x = macd_yesterday, y = residual)
+) +
+  geom_point(alpha = 0.4) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(method = "loess", formula = y ~ x, se = TRUE) +
+  labs(
+    x = "Yesterday's MACD",
+    y = "Train residual"
+  )
+
+print(macd_vs_residuals)
+```
+
+Again we observe approximate linearity in our residuals, with roughly constant variance. However, it could be argued that we observe somewhat lower skedasticity from the ranges of $x=2$ to $x=5$, but i do not beleive this will significantly impact anything. 
+
+## Changepoint effect
+
+```{r}
+#defining this dataset. if i didnt, there would be a vertical line 
+#centered at 0, wou;d be visually misleadfing
+
+active_signal_days <- train_data[
+  train_data$lagged_signal_changepoint_effect != 0,
+]
+
+#signal-asset changepoint effect residuals
+#also pretty linear
+
+signal_changepoint_vs_residuals <- ggplot(
+  active_signal_days,
+  aes(x = lagged_signal_changepoint_effect, y = residual)
+) +
+  geom_point(alpha = 0.4) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(method = "loess", formula = y ~ x, se = TRUE) +
+  labs(
+    x = paste("Size of changepoint in", signal_ticker, "returns"),
+    y = "Train residual"
+  )
+
+print(signal_changepoint_vs_residuals)
+```
+
+This plot includes only observations with a nonzero changepoint signal. That makes variation among active signals easier to inspect, but changes the question: the plot describes residual behaviour **conditional on an active signal**.
+
+The concentration at zero in the full dataset is meaningful, representing days without a qualifying detected change. Omitting it from this figure does not remove it from either fitted model.
+
+here we do see visible curvature, however this should be interpreted with a very high level of caution, due to our small number of observations. Caution will be required with our permitted basis dimension when fitting our GAM later on.
+
+
+
+
+
+
+## RSI
+
+```{r}
+rsi_yesterday_vs_residuals <- ggplot(
+  train_data,
+  aes(x = rsi_yesterday, y = residual)
+) +
+  geom_point(alpha = 0.4) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(method = "loess", formula = y ~ x, se = TRUE) +
+  labs(
+    x = "Yesterday's RSI",
+    y = "Train residual"
+  )
+
+print(rsi_yesterday_vs_residuals)
+```
+
+Again we see a roughly linear relationship. While this slightly skews at the tails, this may just be due to the reduced number of observations having an increased influence upon our LOESS curve. 
+
+
+
+## MACD signal
+
+```{r}
+macd_signal_vs_residuals <- ggplot(
+  train_data,
+  aes(x = macd_signal_yesterday, y = residual)
+) +
+  geom_point(alpha = 0.4) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(method = "loess", formula = y ~ x, se = TRUE) +
+  labs(
+    x = "Yesterday's MACD signal value",
+    y = "Train residual"
+  )
+
+print(macd_signal_vs_residuals)
+```
+
+Again we see a roughly linear relationship. While this slightly skews at the right hand tail, this may just be due to the reduced number of observations having an increased influence upon our LOESS curve. 
+
+## Previous log return
+
+```{r}
+log_return_yesterday_vs_residuals <- ggplot(
+  train_data,
+  aes(x = log_return_yesterday, y = residual)
+) +
+  geom_point(alpha = 0.4) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(method = "loess", formula = y ~ x, se = TRUE) +
+  labs(
+    x = "Yesterday's log return",
+    y = "Train residual"
+  )
+
+print(log_return_yesterday_vs_residuals)
+```
+
+Here, we see a roughly constant variance cloud centered at 0, not being inconsistent with our models' assumptions. Based off of this and our prior covariate residual analysis, we may expect the effective degrees of freedom to be approximately 1 for the majority of our explanatory variables, with potentially increased flexibility in our changepoint based variable. 
+
+
+
+# The generalised additive model
+
+## Specification and estimation
+
+The GAM replaces the linear contributions with smooth functions:
+
+$$
+r_t
+=
+\alpha
++
+\sum_{j=1}^{6}f_j(x_{j,t-1})
++
+\varepsilon_t.
+$$
+
+This relaxes linearity while retaining additivity. The current model contains no interaction terms, so the contribution of each predictor does not explicitly vary with the values of the others.
+
+### Why use a Gaussian family?
+
+Log returns are continuous and can be positive or negative, making a Gaussian model with an identity link a natural starting point for conditional-mean estimation.
+
+This being said, a students t distribution may also be well suited. This is due to the fact that financial returns may exhibit large tail probability masses. 
+
+
+```{r}
+returns <- train_data$log_return_today
+returns <- returns[is.finite(returns)]  # Remove missing or infinite values
+
+normality_log_reutrns <- hist(
+  returns,
+  breaks = 50,
+  freq = FALSE,
+  main = "Histogram of daily log returns",
+  xlim = range(returns),
+  xlab = "Daily log return"
+)
+
+curve(
+  dnorm(x, mean = mean(returns), sd = sd(returns)),
+  add = TRUE,
+  col = "red",
+  lwd = 2
+)
+```
+
+
+
+Here we see a slightly right skewed, approximately gaussian distribution. It is worth noting we see a steady ramp to a singular mode, and a relatively fast decline in frequency afterwards. This may then imply fitting a Beta or Gamma distribution may be useful, however this is a potential improvement for a later date.
+
+
+
+
+### Why use REML?
+
+I read this was standard for this sort of problem. In reality, it may not be optimal, and this would be something I would look into further if doing this project again.
+
+
+
+
+
+### Finding an effective model
+
+We will now test $2^p$ models' AIC, and select the model with the lowest such value. 
+
+
+```{r}
+#| label: gam-subset-comparison
+
+library(mgcv)
+
+# ------------------------------------------------------------
+# 1. Variables available for inclusion
+# ------------------------------------------------------------
+
+available_variables <- c(
+  "sma_5_returns_yesterday",
+  "macd_yesterday",
+  "macd_signal_yesterday",
+  "rsi_yesterday",
+  "log_return_yesterday",
+  "lagged_signal_changepoint_effect"
+)
+
+# Choose which criterion determines the displayed top 10.
+sort_by <- "AIC"  # Change to "BIC" if preferred.
+
+# ------------------------------------------------------------
+# 2. Use exactly the same observations for every model
+# ------------------------------------------------------------
+
+required_columns <- c("log_return_today", available_variables)
+
+comparison_data <- train_data[, required_columns, drop = FALSE]
+
+valid_rows <- complete.cases(comparison_data)
+
+for (variable in required_columns) {
+  valid_rows <- valid_rows & is.finite(comparison_data[[variable]])
+}
+
+comparison_data <- comparison_data[valid_rows, , drop = FALSE]
+
+if (nrow(comparison_data) == 0) {
+  stop("No complete observations are available for comparison.")
+}
+
+# ------------------------------------------------------------
+# 3. Generate every inclusion/exclusion combination
+# ------------------------------------------------------------
+
+# FALSE means exclude; TRUE means include.
+# Each variable doubles the number of possible models.
+
+choices <- rep(list(c(FALSE, TRUE)), length(available_variables))
+names(choices) <- available_variables
+
+combinations <- expand.grid(
+  choices,
+  KEEP.OUT.ATTRS = FALSE,
+  stringsAsFactors = FALSE
+)
+
+number_of_models <- nrow(combinations)
+
+# Save fitted models and their comparison statistics.
+gam_subset_models <- vector("list", number_of_models)
+result_rows <- vector("list", number_of_models)
+
+# ------------------------------------------------------------
+# 4. Fit each GAM and calculate AIC and BIC
+# ------------------------------------------------------------
+
+for (i in seq_len(number_of_models)) {
+
+  included <- as.logical(unlist(combinations[i, ], use.names = FALSE))
+  selected_variables <- available_variables[included]
+
+  if (length(selected_variables) == 0) {
+
+    # The empty subset gives an intercept-only model.
+    model_formula <- log_return_today ~ 1
+    model_description <- "Intercept only"
+
+  } else {
+
+    # Each included variable enters as a smooth, as in your GAM.
+    smooth_terms <- paste0("s(", selected_variables, ")")
+
+    model_formula <- reformulate(
+      smooth_terms,
+      response = "log_return_today"
+    )
+
+    model_description <- paste(smooth_terms, collapse = " + ")
+  }
+
+  # Record failures rather than stopping the entire comparison.
+  fitted_model <- tryCatch(
+    mgcv::gam(
+      formula = model_formula,
+      family = gaussian(),
+      data = comparison_data,
+      method = "ML",
+      na.action = na.fail
+    ),
+    error = function(e) e
+  )
+
+  aic_value <- NA_real_
+  bic_value <- NA_real_
+  status <- "OK"
+
+  if (inherits(fitted_model, "error")) {
+
+    status <- conditionMessage(fitted_model)
+
+  } else if (isFALSE(fitted_model$converged)) {
+
+    status <- "Model did not converge"
+
+  } else {
+
+    gam_subset_models[[i]] <- fitted_model
+
+    aic_value <- AIC(fitted_model)
+    bic_value <- BIC(fitted_model)
+  }
+
+  result_rows[[i]] <- data.frame(
+    Model_ID = i,
+    Terms = model_description,
+    Number_of_variables = length(selected_variables),
+    AIC = aic_value,
+    BIC = bic_value,
+    Status = status
+  )
+}
+
+# ------------------------------------------------------------
+# 5. Rank successful models
+# ------------------------------------------------------------
+
+gam_subset_results <- do.call(rbind, result_rows)
+
+successful <- with(
+  gam_subset_results,
+  Status == "OK" & is.finite(AIC) & is.finite(BIC)
+)
+
+gam_subset_failures <- gam_subset_results[!successful, , drop = FALSE]
+gam_subset_results <- gam_subset_results[successful, , drop = FALSE]
+
+if (nrow(gam_subset_results) == 0) {
+  stop("No models fitted successfully. Inspect gam_subset_failures.")
+}
+
+gam_subset_results$AIC_rank <- rank(
+  gam_subset_results$AIC,
+  ties.method = "min"
+)
+
+gam_subset_results$BIC_rank <- rank(
+  gam_subset_results$BIC,
+  ties.method = "min"
+)
+
+
+
+
+gam_subset_results <- gam_subset_results[
+  order(gam_subset_results[[sort_by]]),
+]
+
+# ------------------------------------------------------------
+# 6. Display the top 10
+# ------------------------------------------------------------
+
+top_10 <- head(
+  gam_subset_results[, c(
+    "Model_ID",
+    "Terms",
+    "Number_of_variables",
+    "AIC",
+    "AIC_rank",
+    "BIC",
+    "BIC_rank"
+  )],
+  10
+)
+
+cat(
+  "Attempted:", number_of_models, "models.",
+  "Successfully compared:", nrow(gam_subset_results), "models.",
+  "Observations per model:", nrow(comparison_data), "\n\n"
+)
+
+knitr::kable(
+  top_10,
+  digits = 3,
+  row.names = FALSE,
+  caption = paste("Top 10 Gaussian GAM subsets ranked by", sort_by)
+)
+
+# Display any failed fits so they are not silently overlooked.
+if (nrow(gam_subset_failures) > 0) {
+  print(knitr::kable(
+    gam_subset_failures[, c("Model_ID", "Terms", "Status")],
+    row.names = FALSE,
+    caption = "Models excluded because fitting or scoring failed"
+  ))
+}
+
+# Retrieve the highest-ranked fitted model if needed later.
+best_model_id <- gam_subset_results$Model_ID[1]
+best_subset_gam <- gam_subset_models[[best_model_id]]
+```
+
+
+
+
+
+
+
+```{r}
+gam_model_1 <- best_subset_gam
+
+print(summary(gam_model_1))
+```
+
+
+
+## Interpreting the GAM summary
+
+The effective degrees of freedom (EDF) describe the estimated complexity of each smooth. Ie what degree polynomial has been fitted. 
+
+An EDF above one is not, by itself, a formal test establishing nonlinearity. In the future, it would be good to test basis dimension restrictions and how this may alter predictive power.
+
+
+Training adjusted $R^2$ and deviance explained describe in-sample fit. Even if these improve relative to OLS, the improvement could reflect fitting historical noise rather than learning a relationship that persists.
+
+
+
+
+
+# Next stage: evaluating forecasts
+
+The substantive forecasting question remains open until both models are evaluated on the same held-out observations.
+
+For model $M$, test Root Mean Squared Error (RMSE) will be
+
+$$
+\operatorname{RMSE}_M
+=
+\sqrt{
+\frac{1}{n_{\mathrm{test}}}
+\sum_{t\in\mathcal{T}_{\mathrm{test}}}
+\left(r_t-\widehat{r}_{t,M}\right)^2
+}.
+$$
+
+The percentage reduction relative to OLS can then be expressed as
+
+$$
+100
+\left(
+\frac{
+\operatorname{RMSE}_{\mathrm{OLS}}
+-
+\operatorname{RMSE}_{\mathrm{GAM}}
+}{
+\operatorname{RMSE}_{\mathrm{OLS}}
+}
+\right).
+$$
+
+A positive value would favour the GAM on that test sample. Whether the reduction is substantial will require considering its magnitude and stability, not simply its sign.
+
+
+
+
+
+```{r}
+## ================== FINDING ROOT MEAN SQUARED ERROR
+
+n_test <- nrow(test_data)
+linear_predictions <- predict.lm(linear_model_2, test_data)
+GAM_predictions <- predict.gam(gam_model_1, test_data)
+
+
+RMSE_linear <- sqrt(mean(
+  (test_data$log_return_today - linear_predictions)^2
+))
+
+RMSE_GAM <- sqrt(mean(
+  (test_data$log_return_today - GAM_predictions)^2
+))
+
+RMSE_constant <- sqrt(mean(
+  (test_data$log_return_today - mean(train_data$log_return_today))^2
+))
+
+
+
+#improvement quantifiers
+percentage_improvement_linear_gam <- 100 * (
+  (RMSE_linear - RMSE_GAM) / RMSE_linear
+)
+
+
+
+percentage_improvement_gam_constant <- 100 * (
+  (RMSE_constant - RMSE_GAM) / RMSE_constant
+)
+
+
+
+
+
+cat("Improvement of GAM relative to linear:", percentage_improvement_linear_gam, "%\n")
+cat("Improvement of GAM relative to constant:", percentage_improvement_gam_constant, "%\n")
+
+
+
+
+
+
+
+
+
+
+```
+
+
+
+
+
+
+```{r}
+# Compare in-sample (training) and test RMSE for both models
+RMSE_comparison <- data.frame(
+  Model = c("Linear", "Gaussian GAM"),
+  In_sample_RMSE = c(
+    sqrt(mean((train_data$log_return_today - fitted(linear_model_2))^2)),
+    sqrt(mean((train_data$log_return_today - fitted(gam_model_1))^2))
+  ),
+  Test_RMSE = c(RMSE_linear, RMSE_GAM)
+)
+
+print(RMSE_comparison, row.names = FALSE)
+```
+
