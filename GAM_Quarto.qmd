@@ -769,8 +769,7 @@ curve(
 
 
 
-Here we see a slightly right skewed, approximately gaussian distribution. It is worth noting we see a steady ramp to a singular mode, and a relatively fast decline in frequency afterwards. This may then imply fitting a Beta or Gamma distribution may be useful, however this is a potential improvement for a later date.
-
+Here we see a slightly right skewed, approximately gaussian distribution. It is worth noting we see a steady ramp to a singular mode, and a relatively fast decline in frequency afterwards. 
 
 
 
@@ -1015,7 +1014,7 @@ print(summary(gam_model_1))
 
 ## Interpreting the GAM summary
 
-The effective degrees of freedom (EDF) describe the estimated complexity of each smooth. Ie what degree polynomial has been fitted. 
+The effective degrees of freedom (EDF) describe the estimated complexity of each smooth. 
 
 An EDF above one is not, by itself, a formal test establishing nonlinearity. In the future, it would be good to test basis dimension restrictions and how this may alter predictive power.
 
